@@ -40,7 +40,8 @@ python main.py --dataset assist2017_pid --model akt_pid
 
 Here is an example for using AKT-NonRasch model (on all datasets):
 ```
-python3 main.py --dataset assist2015 --model akt_cid
+python main.py --dataset assist2015 --model akt_cid
+python main.py --dataset statics --model akt_cid
 ```
 
 ### Errata

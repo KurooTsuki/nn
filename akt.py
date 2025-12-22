@@ -1,3 +1,4 @@
+#try1效果最好的那版，，，
 
 import torch
 from torch import nn
@@ -19,7 +20,7 @@ class Dim(IntEnum):
 
 
 class AbilityRNNTracker(nn.Module):
-    def __init__(self, n_question, d_ability=16, dropout=0.1):
+    def __init__(self, n_question, d_ability=32, dropout=0.1):
         super().__init__()
         self.n_question = n_question
         self.d_ability = d_ability
@@ -102,7 +103,7 @@ class AKT(nn.Module):
 
         # 新版：慢通道（能力追踪）—— 基于交互序列的 RNN
         # 能力维度设为一个较小的值，比如 16（可自己调成 8/32 等）
-        self.d_ability = 16
+        self.d_ability = 32
         # 把主干的题目 embedding q_embed 从 d_model 映射到 d_ability
         # 这里就实现了“复用 AKT 原本题目 embedding，再降维到 ability 空间”
         self.q_to_ability = nn.Linear(d_model, self.d_ability, bias=False)
@@ -112,9 +113,20 @@ class AKT(nn.Module):
             d_ability=self.d_ability,
             dropout=dropout
         )
-
+        # ===== 修改点 1：在这里添加门控相关的层 =====
+        # 1. z_seq 到 d_model 的投影层
+        self.z_proj = nn.Linear(self.d_ability, d_model, bias=False)
+        # 2. 门控网络：输入 [d_output, z_seq, q_embed_data]，输出门控系数
+        self.gate_net = nn.Sequential(
+            nn.Linear(d_model + self.d_ability + d_model, d_model),  # 输入：3个向量拼接
+            nn.Tanh(),
+            nn.Linear(d_model, d_model),
+            nn.Sigmoid()  # 输出 [0,1] 的门控系数
+        )
+        # ===== 修改点 1 结束 =====
+        # 原来的 self.out 改成只接收 fusion（不再是 concat）
         self.out = nn.Sequential(
-            nn.Linear(d_model + self.d_ability + embed_l, final_fc_dim),
+            nn.Linear(d_model, final_fc_dim),  # 改：原来是 d_model + self.d_ability + embed_l
             nn.ReLU(),
             nn.Dropout(self.dropout),
             nn.Linear(final_fc_dim, 256),
@@ -167,12 +179,25 @@ class AKT(nn.Module):
 
         smooth_loss = torch.tensor(0.0, device=q_embed_data.device)
 
-        # 拼接
-        concat_q = torch.cat([d_output, z_seq, q_embed_data], dim=-1)  # [B, L, d_model + d_ability + d_model]
-        output = self.out(concat_q)
+        # ===== 修改点 2：删除原来的 concat，改成门控融合 =====
+        # 原来的代码（注释掉或删掉）：
+        # concat_q = torch.cat([d_output, z_seq, q_embed_data], dim=-1)
+        # output = self.out(concat_q)
+        # 新代码：门控融合
+        z_aligned = self.z_proj(z_seq)  # [B, L, d_model]，把 z_seq 投影到和 d_output 一样的维度
+        # 门控输入：拼接 d_output、z_seq、q_embed_data
+        gate_input = torch.cat([d_output, z_seq, q_embed_data], dim=-1)  # [B, L, d_model + d_ability + d_model]
+        # 计算门控系数
+        g = self.gate_net(gate_input)  # [B, L, d_model]
+        # 门控融合：g 控制"保留多少 d_output"，(1-g) 控制"保留多少 z_aligned"
+        fusion = g * d_output + (1 - g) * z_aligned  # [B, L, d_model]
+        # 用融合后的表示做预测
+        output = self.out(fusion)  # [B, L, 1]
+        # ===== 修改点 2 结束 =====
 
         # 计算loss
         labels = target.reshape(-1)
+
         m = nn.Sigmoid()
         preds = (output.reshape(-1))  # logit
         mask = labels > -0.9

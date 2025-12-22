@@ -1,4 +1,4 @@
-#没有上升的那个冗余版本
+#改了之后的,用了folibi的
 
 import torch
 from torch import nn
@@ -13,67 +13,72 @@ import numpy as np
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
+# ===== 新增：FoLiBi slopes 计算函数 =====
+def get_folibi_slopes(n_heads):
+    """
+    计算 FoLiBi 的 slopes: m_h = 2^(-8/H * h)
+    Args:
+        n_heads: 注意力头数
+    Returns:
+        slopes: [n_heads] 的 Tensor
+    """
+
+    def get_slopes_power_of_2(n):
+        start = 2 ** (-(2 ** -(math.log2(n) - 3)))
+        ratio = start
+        return [start * (ratio ** i) for i in range(n)]
+
+    if math.log2(n_heads).is_integer():
+        return torch.Tensor(get_slopes_power_of_2(n_heads))
+    else:
+        closest_power_of_2 = 2 ** math.floor(math.log2(n_heads))
+        slopes = get_slopes_power_of_2(closest_power_of_2)
+        extra_slopes = get_slopes_power_of_2(2 * closest_power_of_2)
+        slopes.extend(extra_slopes[:n_heads - closest_power_of_2])
+        return torch.Tensor(slopes[:n_heads])
+
+
 class Dim(IntEnum):
     batch = 0
     seq = 1
     feature = 2
 
-#新增！
-class AbilityTracker(nn.Module):
-    """
-    慢通道：追踪跨概念的稳定能力状态
-    通过对历史h的全局平均 + 累积统计特征来实现"慢速"更新
-    """
 
-    def __init__(self, d_model, dropout=0.1):
+class AbilityRNNTracker(nn.Module):
+    def __init__(self, n_question, d_ability=16, dropout=0.1):
         super().__init__()
-        self.d_model = d_model
+        self.n_question = n_question
+        self.d_ability = d_ability
 
-        # 统计特征维度：1个 (序列内累积正确率)
-        n_stats = 1
+        self.r_embed = nn.Embedding(2, d_ability)  # r ∈ {0,1}
 
-        # 融合层：把 (全局平均h + 累积正确率) 映射回 d_model
-        self.fusion = nn.Sequential(
-            nn.Linear(d_model + n_stats, d_model),
-            nn.Tanh(),  # 限制值域，增加稳定性
-            nn.Dropout(dropout)
+        # RNN：GRU，hidden_size = d_ability
+        self.rnn = nn.GRU(
+            input_size=d_ability,
+            hidden_size=d_ability,
+            batch_first=True
+        )
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, q_embed_for_ability, target):
+
+        batch_size, seq_len, _ = q_embed_for_ability.size()
+        device = q_embed_for_ability.device
+
+        r_t = target.clamp(min=0).long()  # -1/0/1 -> 0/0/1
+
+        r_emb = self.r_embed(r_t)
+        ability_input = q_embed_for_ability + r_emb
+
+        zero_pad = torch.zeros(batch_size, 1, self.d_ability, device=device)
+        ability_input_shifted = torch.cat(
+            [zero_pad, ability_input[:, :-1, :]],
+            dim=1
         )
 
-    def forward(self, h_seq, target_seq):
-
-        batch_size, seq_len, _ = h_seq.size()
-        device = h_seq.device
-
-        # ✅ 关键修复：右移 target 和 h
-        target_shifted = torch.cat([
-            torch.zeros(batch_size, 1, device=device),
-            target_seq[:, :-1]
-        ], dim=1)
-
-        h_shifted = torch.cat([
-            torch.zeros(batch_size, 1, self.d_model, device=device),
-            h_seq[:, :-1, :]
-        ], dim=1)
-
-        # 基于右移后的数据计算统计特征
-        mask = (target_shifted > -0.5).float()
-        corrects = (target_shifted * mask).float()
-
-        cum_correct = torch.cumsum(corrects, dim=1)
-        cum_count = torch.cumsum(mask, dim=1)
-        cum_acc = cum_correct / (cum_count + 1e-5)
-        stat_feature = cum_acc.unsqueeze(-1)
-
-        # 基于右移后的 h 计算平滑特征
-        h_cum = torch.cumsum(h_shifted, dim=1)
-        denominator = torch.arange(1, seq_len + 1, device=device).view(1, -1, 1)
-        h_avg_so_far = h_cum / denominator
-
-        # 融合
-        concat_input = torch.cat([h_avg_so_far, stat_feature], dim=-1)
-        a_seq = self.fusion(concat_input)
-
-        return a_seq
+        z_seq, _ = self.rnn(ability_input_shifted)
+        z_seq = self.dropout(z_seq)
+        return z_seq
 
 
 class AKT(nn.Module):
@@ -121,15 +126,21 @@ class AKT(nn.Module):
         self.model = Architecture(n_question=n_question, n_blocks=n_blocks, n_heads=n_heads, dropout=dropout,
                                     d_model=d_model, d_feature=d_model / n_heads, d_ff=d_ff,  kq_same=self.kq_same, model_type=self.model_type)
 
-        # 新增：慢通道模块
-        self.ability_tracker = AbilityTracker(d_model=d_model, dropout=dropout)
+        # 新版：慢通道（能力追踪）—— 基于交互序列的 RNN
+        # 能力维度设为一个较小的值，比如 16（可自己调成 8/32 等）
+        self.d_ability = 16
+        # 把主干的题目 embedding q_embed 从 d_model 映射到 d_ability
+        # 这里就实现了“复用 AKT 原本题目 embedding，再降维到 ability 空间”
+        self.q_to_ability = nn.Linear(d_model, self.d_ability, bias=False)
+        # 能力追踪模块：内部只处理 [题目在 ability 空间的表示 + 正误 embedding]，不关心 d_model
+        self.ability_tracker = AbilityRNNTracker(
+            n_question=self.n_question,
+            d_ability=self.d_ability,
+            dropout=dropout
+        )
 
-        # 输出层：输入是 [d_output, q_embed_data] 拼接（即 [编码后的序列特征, 当前题 embedding]）
-        # 输出是 logit（未过 sigmoid）
-        # 修改：输出层输入维度从 (d_model + embed_l) 改为 (d_model*2 + embed_l)
-        # 因为现在是 [h_t, a_t, q_embed]
         self.out = nn.Sequential(
-            nn.Linear(d_model * 2 + embed_l, final_fc_dim),  # 修改这里
+            nn.Linear(d_model + self.d_ability + embed_l, final_fc_dim),
             nn.ReLU(),
             nn.Dropout(self.dropout),
             nn.Linear(final_fc_dim, 256),
@@ -173,22 +184,17 @@ class AKT(nn.Module):
         else:
             c_reg_loss = 0.
 
-        # 进入 Transformer 结构编码(快通道)
+        # ability 通道用的题目 embedding（低维）：共用 q_embed，再投影到 d_ability
+        q_embed_for_ability = self.q_to_ability(q_embed_data)  # [B, L, d_ability]
+
         d_output = self.model(q_embed_data, qa_embed_data)  # 211x512
 
-        # 新增：计算慢通道
-        a_output = self.ability_tracker(d_output, target)  # [B, L, d_model]
+        z_seq = self.ability_tracker(q_embed_for_ability, target)  # [B, L, d_ability]
 
-        # 新增：计算平滑正则项 (让a_t变化不要太大)
-        # a_t - a_{t-1} 的L2范数
-        if a_output.size(1) > 1:  # 序列长度>1才计算
-            a_diff = a_output[:, 1:, :] - a_output[:, :-1, :]  # [B, L-1, d_model]
-            smooth_loss = (a_diff ** 2).sum() * self.lambda_smooth
-        else:
-            smooth_loss = 0.
+        smooth_loss = torch.tensor(0.0, device=q_embed_data.device)
 
-        # 拼接：[快通道, 慢通道, 当前题目]
-        concat_q = torch.cat([d_output, a_output, q_embed_data], dim=-1)  # [B, L, d_model*2 + embed_l]
+        # 拼接
+        concat_q = torch.cat([d_output, z_seq, q_embed_data], dim=-1)  # [B, L, d_model + d_ability + d_model]
         output = self.out(concat_q)
 
         # 计算loss
@@ -198,11 +204,17 @@ class AKT(nn.Module):
         mask = labels > -0.9
         masked_labels = labels[mask].float()
         masked_preds = preds[mask]
-        loss = nn.BCEWithLogitsLoss(reduction='none')
-        output = loss(masked_preds, masked_labels)
-
-        # 新增：加上平滑正则项
-        return output.sum() + c_reg_loss + smooth_loss, m(preds), mask.sum(), a_output, smooth_loss
+        loss_fn = nn.BCEWithLogitsLoss(reduction='none')
+        output_loss = loss_fn(masked_preds, masked_labels)
+        # 总 loss：BCE + c_reg_loss（当前不加平滑）
+        total_loss = output_loss.sum() + c_reg_loss
+        # 返回保持 5 个值：
+        #   1) total_loss
+        #   2) sigmoid 后的 preds（全序列）
+        #   3) 有效标签数量 mask.sum()
+        #   4) 能力轨迹 z_seq（替代原来的 a_output）
+        #   5) smooth_loss（目前恒为 0，占位）
+        return total_loss, m(preds), mask.sum(), z_seq, smooth_loss
 
 
 class Architecture(nn.Module):
@@ -342,6 +354,23 @@ class MultiHeadAttention(nn.Module):
         self.out_proj = nn.Linear(d_model, d_model, bias=bias)
         self.gammas = nn.Parameter(torch.zeros(n_heads, 1, 1))
         torch.nn.init.xavier_uniform_(self.gammas)
+        # ===== 新增：FoLiBi bias 初始化 =====
+        # 计算 slopes: [n_heads]
+        slopes = get_folibi_slopes(n_heads)
+
+        # 构造 alibi_bias: slopes * [0, 1, 2, ..., 511]
+        # 假设最大序列长度 512（可根据实际情况调整）
+        max_len = 512
+        positions = torch.arange(max_len).float()  # [max_len]
+
+        # slopes: [n_heads] -> [n_heads, 1]
+        # positions: [max_len] -> [1, max_len]
+        # alibi_bias: [n_heads, max_len]
+        alibi_bias = slopes.unsqueeze(1) * positions.unsqueeze(0)
+
+        # 注册为 buffer（不参与梯度，但会保存到 state_dict）
+        self.register_buffer('folibi_bias', alibi_bias)
+        # ===== 结束新增 =====
 
         self._reset_parameters()
 
@@ -359,32 +388,32 @@ class MultiHeadAttention(nn.Module):
             constant_(self.out_proj.bias, 0.)
 
     def forward(self, q, k, v, mask, zero_pad):
-
         bs = q.size(0)
-
-        # perform linear operation and split into h heads
-
+        #线性投影
         k = self.k_linear(k).view(bs, -1, self.h, self.d_k)
 
         if self.kq_same is False:
-            q = self.q_linear(q).view(bs, -1, self.h, self.d_k)
+            q = self.q_linear(q).view(bs, -1, self.h, self.d_ka)
         else:
             q = self.k_linear(q).view(bs, -1, self.h, self.d_k)
-
         v = self.v_linear(v).view(bs, -1, self.h, self.d_k)
-
         # transpose to get dimensions bs * h * sl * d_model
-
         k = k.transpose(1, 2)
         q = q.transpose(1, 2)
         v = v.transpose(1, 2)
 
-        # calculate attention using function we will define next
+        # ===== 修改：传递 folibi_bias =====
         gammas = self.gammas
-        scores = attention(q, k, v, self.d_k,
-                           mask, self.dropout, zero_pad, gammas)
+        # 如果要用 FoLiBi，传 self.folibi_bias；否则传 None（用原始 AKT）
+        scores = attention(
+            q, k, v, self.d_k,
+            mask, self.dropout, zero_pad,
+            gamma=gammas,
+            folibi_bias=self.folibi_bias  # ← 新增参数
+        )
+        # ===== 结束修改 =====
 
-        # concatenate heads and put through final linear layer
+        # concatenate heads
         concat = scores.transpose(1, 2).contiguous()\
             .view(bs, -1, self.d_model)
 
@@ -393,43 +422,77 @@ class MultiHeadAttention(nn.Module):
         return output
 
 
-def attention(q, k, v, d_k, mask, dropout, zero_pad, gamma=None):
+def attention(q, k, v, d_k, mask, dropout, zero_pad, gamma=None, folibi_bias=None):
     """
-    This is called by Multi-head atention object to find the values.
+    计算注意力，支持原始 AKT 衰减或 FoLiBi
+
+    Args:
+        q, k, v: [batch, heads, seq_len, d_k]
+        folibi_bias: [heads, max_len] FoLiBi 线性 bias（可选）
     """
-    scores = torch.matmul(q, k.transpose(-2, -1)) / \
-        math.sqrt(d_k)  # BS, 8, seqlen, seqlen
+    # 1. 计算原始 QK 分数
+    scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(d_k)
+    # [batch, heads, seq_len, seq_len]
+
     bs, head, seqlen = scores.size(0), scores.size(1), scores.size(2)
 
-    x1 = torch.arange(seqlen).expand(seqlen, -1).to(device)
-    x2 = x1.transpose(0, 1).contiguous()
+    # ===== 判断使用哪种衰减方式 =====
+    if folibi_bias is not None:
+        # ===== FoLiBi 方式 =====
+        # folibi_bias: [heads, max_len] -> 截取到 [heads, seqlen]
+        bias = folibi_bias[:, :seqlen]  # [heads, seqlen]
 
-    with torch.no_grad():
-        scores_ = scores.masked_fill(mask == 0, -1e32)
-        scores_ = F.softmax(scores_, dim=-1)  # BS,8,seqlen,seqlen
-        scores_ = scores_ * mask.float().to(device)
-        distcum_scores = torch.cumsum(scores_, dim=-1)  # bs, 8, sl, sl
-        disttotal_scores = torch.sum(
-            scores_, dim=-1, keepdim=True)  # bs, 8, sl, 1
-        position_effect = torch.abs(
-            x1-x2)[None, None, :, :].type(torch.FloatTensor).to(device)  # 1, 1, seqlen, seqlen
-        # bs, 8, sl, sl positive distance
-        dist_scores = torch.clamp(
-            (disttotal_scores-distcum_scores)*position_effect, min=0.)
-        dist_scores = dist_scores.sqrt().detach()
-    m = nn.Softplus()
-    gamma = -1. * m(gamma).unsqueeze(0)  # 1,8,1,1
-    # Now after do exp(gamma*distance) and then clamp to 1e-5 to 1e5
-    total_effect = torch.clamp(torch.clamp(
-        (dist_scores*gamma).exp(), min=1e-5), max=1e5)
-    scores = scores * total_effect
+        # 扩展到 [batch, heads, 1, seqlen]，然后 broadcast 到每一行
+        bias = bias.unsqueeze(0).unsqueeze(2)  # [1, heads, 1, seqlen]
 
+        # 直接加到 scores 上（注意是加法！）
+        scores = scores + bias  # [batch, heads, seqlen, seqlen]
+
+    else:
+        # ===== 原始 AKT 的 Monotonic 衰减方式 =====
+        # 构建位置距离矩阵
+        x1 = torch.arange(seqlen).expand(seqlen, -1).to(device)
+        x2 = x1.transpose(0, 1).contiguous()
+
+        with torch.no_grad():
+            scores_ = scores.masked_fill(mask == 0, -1e32)
+            scores_ = F.softmax(scores_, dim=-1)
+            scores_ = scores_ * mask.float().to(device)
+            distcum_scores = torch.cumsum(scores_, dim=-1)
+            disttotal_scores = torch.sum(scores_, dim=-1, keepdim=True)
+
+            # 时间间隔
+            position_effect = torch.abs(x1 - x2)[None, None, :, :].type(torch.FloatTensor).to(device)
+
+            # 计算衰减权重
+            dist_scores = torch.clamp(
+                (disttotal_scores - distcum_scores) * position_effect, min=0.)
+            dist_scores = dist_scores.sqrt().detach()
+
+        m = nn.Softplus()
+        # 应用指数衰减
+        gamma = -1. * m(gamma).unsqueeze(0)
+        total_effect = torch.clamp(torch.clamp(
+            (dist_scores * gamma).exp(), min=1e-5), max=1e5)
+
+        # 修正原始 scores（乘法）
+        scores = scores * total_effect
+    # ===== 结束分支 =====
+
+    # 2. 应用 causal mask
     scores.masked_fill_(mask == 0, -1e32)
-    scores = F.softmax(scores, dim=-1)  # BS,8,seqlen,seqlen
+
+    # 3. Softmax
+    scores = F.softmax(scores, dim=-1)
+
+    # 4. zero padding（如果需要）
     if zero_pad:
         pad_zero = torch.zeros(bs, head, 1, seqlen).to(device)
         scores = torch.cat([pad_zero, scores[:, :, 1:, :]], dim=2)
+
     scores = dropout(scores)
+
+    # 5. 加权求和
     output = torch.matmul(scores, v)
     return output
 
@@ -461,3 +524,5 @@ class CosinePositionalEmbedding(nn.Module):
 
     def forward(self, x):
         return self.weight[:, :x.size(Dim.seq), :]  # ( 1,seq,  Feature)
+
+

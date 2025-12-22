@@ -1,3 +1,4 @@
+#改过的
 # Code reused from https://github.com/jennyzhang0215/DKVMN.git
 import numpy as np
 import torch
@@ -92,11 +93,11 @@ def train(net, params, optimizer, q_data, qa_data, pid_data, label):
         if pid_flag:
             input_pid = torch.from_numpy(input_pid).long().to(device)
 
-        # 修改这里：接收额外的返回值
+        # 修改这里：两种都接收2个额外的返回值
         if pid_flag:
             loss, pred, true_ct, a_output, smooth_loss = net(input_q, input_qa, target, input_pid)
         else:
-            loss, pred, true_ct = net(input_q, input_qa, target)
+            loss, pred, true_ct, a_output, smooth_loss = net(input_q, input_qa, target)
             a_output = None
             smooth_loss = 0
 
@@ -211,11 +212,11 @@ def test(net, params, optimizer, q_data, qa_data, pid_data, label):
             input_pid = torch.from_numpy(input_pid).long().to(device)
 
         with torch.no_grad():
-            # 修改这里：接收额外的返回值
+            # 修改这里：两个也都接收额外的返回值
             if pid_flag:
                 loss, pred, ct, a_output, smooth_loss = net(input_q, input_qa, target, input_pid)
             else:
-                loss, pred, ct = net(input_q, input_qa, target)
+                loss, pred, ct, a_output, smooth_loss  = net(input_q, input_qa, target)
                 a_output = None
                 smooth_loss = 0
 
